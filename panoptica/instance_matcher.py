@@ -29,6 +29,13 @@ class MatchingContext:
     n_ref_labels: int | None = None
     processing_pair_orig_shape: tuple | None = None
     voxelspacing: tuple[float, ...] | None = None
+    metric_kwargs: dict[Metric, dict] | None = None
+
+    def metric_settings(self, metric: Metric) -> dict:
+        """Return the settings (extra keyword arguments) given for ``metric``, or an empty dict."""
+        if self.metric_kwargs is None:
+            return {}
+        return dict(self.metric_kwargs.get(metric, {}))
 
     @property
     def is_part_group(self) -> bool:
@@ -113,6 +120,7 @@ class InstanceMatchingAlgorithm(SupportsConfig, metaclass=ABCMeta):
         n_ref_labels=None,
         processing_pair_orig_shape=None,
         voxelspacing: tuple[float, ...] | None = None,
+        metric_kwargs: dict[Metric, dict] | None = None,
         **kwargs,
     ) -> MatchedInstancePair:
         """
@@ -124,11 +132,18 @@ class InstanceMatchingAlgorithm(SupportsConfig, metaclass=ABCMeta):
             n_ref_labels: Number of reference labels.
             processing_pair_orig_shape: Original shape of the processing pair.
             voxelspacing: Voxel spacing per axis, used by spatial matching metrics (e.g. ASSD, HD95, NSD). None means unit spacing.
+            metric_kwargs: Settings per metric, as in Panoptica_Evaluator's ``metric_kwargs``, validated the same way (unsupported setting names raise a ValueError). The settings for the matching metric (e.g. ``{Metric.NSD: {"threshold": 2.0}}``) are used when computing matching scores; settings for other metrics are ignored here. They are not part of the matcher's own config: inside an evaluator they come from the evaluator's ``metric_kwargs``. None means the metric's defaults.
             **kwargs: Additional keyword arguments.
 
         Returns:
             MatchedInstancePair: The result of the instance matching.
         """
+        if metric_kwargs is not None:
+            # Imported here, as panoptica_evaluator imports this module
+            from panoptica.panoptica_evaluator import _validate_metric_kwargs
+
+            metric_kwargs = _validate_metric_kwargs(metric_kwargs)
+
         # Create context only if any context information is provided
         context = None
         if (
@@ -136,12 +151,14 @@ class InstanceMatchingAlgorithm(SupportsConfig, metaclass=ABCMeta):
             or n_ref_labels is not None
             or processing_pair_orig_shape is not None
             or voxelspacing is not None
+            or metric_kwargs is not None
         ):
             context = MatchingContext(
                 label_group=label_group,
                 n_ref_labels=n_ref_labels,
                 processing_pair_orig_shape=processing_pair_orig_shape,
                 voxelspacing=voxelspacing,
+                metric_kwargs=metric_kwargs,
             )
 
         instance_labelmap = self._match_instances(
@@ -175,6 +192,9 @@ class InstanceMatchingAlgorithm(SupportsConfig, metaclass=ABCMeta):
         )
         ref_labels = unmatched_instance_pair.ref_labels
         voxelspacing = context.voxelspacing if context is not None else None
+        metric_settings = (
+            context.metric_settings(matching_metric) if context is not None else None
+        )
 
         if context is not None and context.is_part_group:
             assert (
@@ -188,6 +208,7 @@ class InstanceMatchingAlgorithm(SupportsConfig, metaclass=ABCMeta):
                 context.n_ref_labels,
                 matching_metric=matching_metric,
                 voxelspacing=voxelspacing,
+                metric_settings=metric_settings,
             )
         else:
             return _calc_matching_metric_of_overlapping_labels(
@@ -196,6 +217,7 @@ class InstanceMatchingAlgorithm(SupportsConfig, metaclass=ABCMeta):
                 ref_labels,
                 matching_metric=matching_metric,
                 voxelspacing=voxelspacing,
+                metric_settings=metric_settings,
             )
 
     @classmethod
@@ -297,6 +319,7 @@ class ThresholdBasedMatching(InstanceMatchingAlgorithm):
         n_ref_labels=None,
         processing_pair_orig_shape=None,
         voxelspacing: tuple[float, ...] | None = None,
+        metric_kwargs: dict[Metric, dict] | None = None,
         *,
         matching_threshold: float | None = None,
         **kwargs,
@@ -307,6 +330,7 @@ class ThresholdBasedMatching(InstanceMatchingAlgorithm):
             n_ref_labels=n_ref_labels,
             processing_pair_orig_shape=processing_pair_orig_shape,
             voxelspacing=voxelspacing,
+            metric_kwargs=metric_kwargs,
             matching_threshold=(
                 matching_threshold
                 if matching_threshold is not None
@@ -555,12 +579,18 @@ class MaximizeMergeMatching(ThresholdBasedMatching):
             ),
         )
         voxelspacing = context.voxelspacing if context is not None else None
+        metric_settings = (
+            context.metric_settings(self._matching_metric)
+            if context is not None
+            else None
+        )
         mm_pairs = _calc_matching_metric_of_overlapping_labels(
             prediction_arr=pred_arr,
             reference_arr=ref_arr,
             ref_labels=ref_labels,
             matching_metric=self._matching_metric,
             voxelspacing=voxelspacing,
+            metric_settings=metric_settings,
         )
 
         # Loop through matched instances to compute PQ components
@@ -577,6 +607,7 @@ class MaximizeMergeMatching(ThresholdBasedMatching):
                     unmatched_instance_pair,
                     voxelspacing=voxelspacing,
                     context=context,
+                    metric_settings=metric_settings,
                 )
                 if new_score > score_ref[ref_label]:
                     labelmap.add_labelmap_entry(pred_label, ref_label)
@@ -600,7 +631,22 @@ class MaximizeMergeMatching(ThresholdBasedMatching):
         unmatched_instance_pair: UnmatchedInstancePair,
         voxelspacing: tuple[float, ...] | None = None,
         context: MatchingContext | None = None,
+        metric_settings: dict | None = None,
     ):
+        """Score the reference instance against the merge of the given predictions.
+
+        Args:
+            pred_labels: Prediction labels already matched to the reference instance. ``new_pred_label`` is appended to this list.
+            new_pred_label: The prediction label to add to the merge.
+            ref_label: The reference instance label.
+            unmatched_instance_pair: The instance pair being matched.
+            voxelspacing: Voxel spacing per axis. None means unit spacing.
+            context: The matching context, used to restore one-hot arrays for spatial metrics.
+            metric_settings: Extra keyword arguments for the matching metric (e.g. the NSD threshold). None means the metric's defaults.
+
+        Returns:
+            The matching metric of the reference instance and the merged predictions.
+        """
         pred_labels.append(new_pred_label)
         score = self._matching_metric(
             _spatial_instance_map(
@@ -612,6 +658,7 @@ class MaximizeMergeMatching(ThresholdBasedMatching):
             ref_instance_idx=ref_label,
             pred_instance_idx=pred_labels,
             voxelspacing=voxelspacing,
+            **(metric_settings or {}),
         )
         return score
 

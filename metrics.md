@@ -42,7 +42,19 @@ metric_kwargs:
   !Metric NSD: {threshold: 2.0}
 ```
 
-Metrics without an entry use their defaults. An unsupported setting name raises a `ValueError`. The voxel spacing is not set here but with `evaluate(..., voxelspacing=...)`. The matching metric of the instance matcher is not affected.
+Metrics without an entry use their defaults. An unsupported setting name raises a `ValueError`. The voxel spacing is not set here but with `evaluate(..., voxelspacing=...)`.
+
+The settings also apply when the metric is the matching metric of the instance matcher. For example, to match instances by NSD with a tolerance of 2 (in the unit of `voxelspacing`):
+
+```python
+evaluator = Panoptica_Evaluator(
+    ...,
+    instance_matcher=NaiveThresholdMatching(matching_metric=Metric.NSD, matching_threshold=0.8),
+    metric_kwargs={Metric.NSD: {"threshold": 2.0}},
+)
+```
+
+Here `matching_threshold=0.8` is the minimum NSD score for a match, and `threshold=2.0` is the NSD tolerance used to compute that score. The same settings are used for matching and for the reported metrics. They are stored in the evaluator's config, not in the matcher's own config.
 
 
 ---

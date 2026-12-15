@@ -136,7 +136,7 @@ class Panoptica_Evaluator(SupportsConfig):
             log_times (bool): If true, will print the times for the different phases of the pipeline.
             verbose (bool): If true, will spit out more details than you want.
             log_intermediate_steps (bool): If true, will log the intermediate steps of the pipeline.
-            metric_kwargs (dict[Metric, dict] | None, optional): Settings passed to individual metrics, for both instance and global metrics, e.g. {Metric.NSD: {"threshold": 2.0}} sets the NSD tolerance (in the unit of voxelspacing). Unsupported setting names raise a ValueError. Matching metrics of the instance matcher are not affected. Defaults to None (metric defaults).
+            metric_kwargs (dict[Metric, dict] | None, optional): Settings passed to individual metrics, for both instance and global metrics, e.g. {Metric.NSD: {"threshold": 2.0}} sets the NSD tolerance (in the unit of voxelspacing). Unsupported setting names raise a ValueError. They also apply to the matching metric of the instance matcher (e.g. NaiveThresholdMatching(matching_metric=Metric.NSD)). Defaults to None (metric defaults).
         """
 
         self.__expected_input = expected_input
@@ -150,14 +150,22 @@ class Panoptica_Evaluator(SupportsConfig):
         self.__eval_metrics = instance_metrics
         self.__global_metrics = global_metrics
         self.__metric_kwargs = _validate_metric_kwargs(metric_kwargs)
+        # The matcher (and so its matching metric) only runs for unmatched input
+        matching_metric = (
+            getattr(instance_matcher, "_matching_metric", None)
+            if expected_input != InputType.MATCHED_INSTANCE
+            else None
+        )
         not_evaluated = [
             m.name
             for m in self.__metric_kwargs
-            if m not in instance_metrics and m not in global_metrics
+            if m not in instance_metrics
+            and m not in global_metrics
+            and m != matching_metric
         ]
         if not_evaluated:
             warnings.warn(
-                f"metric_kwargs has settings for {not_evaluated}, which are not in instance_metrics or global_metrics, so they have no effect."
+                f"metric_kwargs has settings for {not_evaluated}, which are not in instance_metrics, global_metrics or the matching metric of the instance matcher, so they have no effect."
             )
         self.__decision_metric = decision_metric
         self.__decision_threshold = decision_threshold

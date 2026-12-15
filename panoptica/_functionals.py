@@ -237,6 +237,7 @@ def _calc_matching_metric_of_overlapping_labels(
     ref_labels: tuple[int, ...],
     matching_metric: "Metric",
     voxelspacing: tuple[float, ...] | None = None,
+    metric_settings: dict | None = None,
 ) -> list[tuple[float, tuple[int, int]]]:
     """
     Calculates the matching metric for all overlapping labels.
@@ -247,6 +248,7 @@ def _calc_matching_metric_of_overlapping_labels(
         ref_labels: List of unique reference labels
         matching_metric: Metric to use for matching
         voxelspacing: Voxel spacing per axis, used by spatial matching metrics. None means unit spacing.
+        metric_settings: Extra keyword arguments for the matching metric (e.g. the NSD threshold). None means the metric's defaults.
 
     Returns:
         list: Sorted list of (metric_value, (ref_label, pred_label)) pairs
@@ -271,6 +273,7 @@ def _calc_matching_metric_of_overlapping_labels(
                     i[0],
                     i[1],
                     voxelspacing=voxelspacing,
+                    **(metric_settings or {}),
                 ),
                 (i[0], i[1]),
             )
@@ -440,6 +443,7 @@ def _calculate_part_scores_for_all_types(
     n_ref_labels: int,
     matching_metric: "Metric",
     voxelspacing: tuple[float, ...] | None = None,
+    metric_settings: dict | None = None,
 ) -> dict[int, list[tuple[float, tuple[int, int]]]]:
     """
     Calculate part scores for all part types for a given thing pair.
@@ -450,6 +454,8 @@ def _calculate_part_scores_for_all_types(
         reference_arr: Reference array
         n_ref_labels: Number of reference labels
         matching_metric: Metric used for scoring
+        voxelspacing: Voxel spacing per axis of the original (spatial) shape. None means unit spacing.
+        metric_settings: Extra keyword arguments for the matching metric (e.g. the NSD threshold). None means the metric's defaults.
 
     Returns:
         dict: Dictionary mapping part type to list of part scores
@@ -509,6 +515,7 @@ def _calculate_part_scores_for_all_types(
                         ref_label,
                         pred_label,
                         voxelspacing=voxelspacing,
+                        **(metric_settings or {}),
                     )
                     part_pairs_for_type.append((score, (ref_label, pred_label)))
 
@@ -565,6 +572,7 @@ def _calc_matching_metric_of_overlapping_partlabels(
     n_ref_labels: int,
     matching_metric: "Metric",
     voxelspacing: tuple[float, ...] | None = None,
+    metric_settings: dict | None = None,
 ) -> list[tuple[float, tuple[int, int]]]:
     """
     Calculates a combined matching metric for thing+part overlapping labels.
@@ -579,6 +587,7 @@ def _calc_matching_metric_of_overlapping_partlabels(
         n_ref_labels: Number of reference labels
         matching_metric: Metric to use for evaluation
         voxelspacing: Voxel spacing per axis of the original (spatial) shape. None means unit spacing.
+        metric_settings: Extra keyword arguments for the matching metric (e.g. the NSD threshold). None means the metric's defaults.
 
     Returns:
         list: List of (score, (ref_label, pred_label)) pairs
@@ -602,7 +611,12 @@ def _calc_matching_metric_of_overlapping_partlabels(
     thing_pairs = [
         (
             matching_metric.value(
-                reference_arr[0], prediction_arr[0], i, j, voxelspacing=voxelspacing
+                reference_arr[0],
+                prediction_arr[0],
+                i,
+                j,
+                voxelspacing=voxelspacing,
+                **(metric_settings or {}),
             ),
             (i, j),
         )
@@ -644,6 +658,7 @@ def _calc_matching_metric_of_overlapping_partlabels(
             n_ref_labels,
             matching_metric,
             voxelspacing=voxelspacing,
+            metric_settings=metric_settings,
         )
 
         # Determine scoring strategy based on part type presence
