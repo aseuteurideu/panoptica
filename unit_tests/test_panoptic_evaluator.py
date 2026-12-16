@@ -3,6 +3,7 @@
 # coverage report
 # coverage html
 import unittest
+import warnings
 
 import numpy as np
 
@@ -408,6 +409,34 @@ class Test_Panoptica_Evaluator(unittest.TestCase):
         with self.assertWarns(UserWarning):
             self._metric_kwargs_evaluator(
                 {Metric.NSD: {"threshold": 2.0}}, [Metric.DSC, Metric.ASSD]
+            )
+
+    def test_metric_kwargs_matching_metric_does_not_warn(self):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            Panoptica_Evaluator(
+                expected_input=InputType.SEMANTIC,
+                instance_approximator=ConnectedComponentsInstanceApproximator(),
+                instance_matcher=NaiveThresholdMatching(
+                    matching_metric=Metric.NSD, matching_threshold=0.5
+                ),
+                instance_metrics=[Metric.DSC],
+                global_metrics=[Metric.DSC],
+                metric_kwargs={Metric.NSD: {"threshold": 2.0}},
+            )
+        self.assertFalse([w for w in caught if "no effect" in str(w.message)])
+
+    def test_metric_kwargs_matching_metric_without_matching_warns(self):
+        # With matched input the matcher never runs, so the settings have no effect
+        with self.assertWarns(UserWarning):
+            Panoptica_Evaluator(
+                expected_input=InputType.MATCHED_INSTANCE,
+                instance_matcher=NaiveThresholdMatching(
+                    matching_metric=Metric.NSD, matching_threshold=0.5
+                ),
+                instance_metrics=[Metric.DSC],
+                global_metrics=[Metric.DSC],
+                metric_kwargs={Metric.NSD: {"threshold": 2.0}},
             )
 
     def test_metric_kwargs_invalid(self):

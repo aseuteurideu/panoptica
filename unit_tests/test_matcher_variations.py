@@ -1133,3 +1133,136 @@ class Test_Matching_Dilation(unittest.TestCase):
         )
         # The expanded instances' centres are 4 apart, more than the threshold of 3
         self.assertEqual(matched.matched_instances, [])
+
+
+class Test_Matcher_Metric_Kwargs(unittest.TestCase):
+    """Settings in metric_kwargs must also apply to the matching metric."""
+
+    def setUp(self) -> None:
+        disable_citation_reminder()
+        return super().setUp()
+
+    def _shifted_pair(self):
+        ref = np.zeros((40, 40), np.uint16)
+        pred = ref.copy()
+        ref[10:30, 10:20] = 1
+        pred[12:32, 10:20] = 1  # shifted 2 voxels along the first axis
+        # NSD with spacing (1, 1): 0.714 at the default tolerance 1, 1.0 at tolerance 2
+        # NSD with spacing (3, 1): 0.714 at tolerance 2, 1.0 at tolerance 6
+        return pred, ref
+
+    def _evaluator(self, matcher_cls, metric_kwargs):
+        return Panoptica_Evaluator(
+            expected_input=InputType.UNMATCHED_INSTANCE,
+            instance_matcher=matcher_cls(
+                matching_metric=Metric.NSD, matching_threshold=0.9
+            ),
+            instance_metrics=[Metric.DSC],
+            metric_kwargs=metric_kwargs,
+        )
+
+    def test_matching_metric_uses_settings(self):
+        pred, ref = self._shifted_pair()
+        for matcher_cls in (
+            NaiveThresholdMatching,
+            MaxBipartiteMatching,
+            MaximizeMergeMatching,
+        ):
+            with self.subTest(matcher=matcher_cls.__name__):
+                default = self._evaluator(matcher_cls, None)
+                tolerant = self._evaluator(
+                    matcher_cls, {Metric.NSD: {"threshold": 2.0}}
+                )
+                self.assertEqual(default.evaluate(pred, ref)["ungrouped"].tp, 0)
+                self.assertEqual(tolerant.evaluate(pred, ref)["ungrouped"].tp, 1)
+
+    def test_matching_tolerance_in_voxelspacing_units(self):
+        pred, ref = self._shifted_pair()
+        for tolerance, expected_tp in ((2.0, 0), (6.0, 1)):
+            with self.subTest(tolerance=tolerance):
+                evaluator = self._evaluator(
+                    NaiveThresholdMatching, {Metric.NSD: {"threshold": tolerance}}
+                )
+                result = evaluator.evaluate(pred, ref, voxelspacing=(3.0, 1.0))
+                self.assertEqual(result["ungrouped"].tp, expected_tp)
+
+    def test_merge_score_uses_settings(self):
+        ref = np.zeros((40, 40), np.uint16)
+        pred = ref.copy()
+        ref[5:35, 10:20] = 1
+        pred[5:20, 10:20] = 1
+        pred[20:35, 12:22] = 2
+        matcher = MaximizeMergeMatching(matching_metric=Metric.NSD)
+        merged = (pred > 0).astype(np.uint16)
+
+        score = matcher.new_combination_score(
+            [1],
+            2,
+            1,
+            UnmatchedInstancePair(prediction_arr=pred, reference_arr=ref),
+            voxelspacing=(1.0, 1.0),
+            metric_settings={"threshold": 3.0},
+        )
+        expected = Metric.NSD(
+            reference_arr=ref,
+            prediction_arr=merged,
+            voxelspacing=(1.0, 1.0),
+            threshold=3.0,
+        )
+        default = Metric.NSD(
+            reference_arr=ref, prediction_arr=merged, voxelspacing=(1.0, 1.0)
+        )
+        self.assertNotAlmostEqual(expected, default)
+        self.assertAlmostEqual(score, expected)
+
+    def test_part_matching_uses_settings(self):
+        ref = np.zeros((40, 40), np.int32)
+        pred = ref.copy()
+        ref[10:30, 10:20] = 1
+        ref[14:20, 12:18] = 2
+        pred[12:32, 10:20] = 1
+        pred[16:22, 12:18] = 2
+        tps = []
+        for metric_kwargs in (None, {Metric.NSD: {"threshold": 2.0}}):
+            evaluator = Panoptica_Evaluator(
+                expected_input=InputType.SEMANTIC,
+                instance_approximator=ConnectedComponentsInstanceApproximator(),
+                instance_matcher=NaiveThresholdMatching(
+                    matching_metric=Metric.NSD, matching_threshold=0.9
+                ),
+                segmentation_class_groups=SegmentationClassGroups(
+                    {"Part": LabelPartGroup([1], [2], False)}
+                ),
+                instance_metrics=[Metric.DSC],
+                metric_kwargs=metric_kwargs,
+            )
+            tps.append(evaluator.evaluate(pred, ref)["part"].tp)
+        self.assertEqual(tps, [0, 1])
+
+    def test_direct_match_instances_uses_settings(self):
+        pred, ref = self._shifted_pair()
+        matcher = NaiveThresholdMatching(
+            matching_metric=Metric.NSD, matching_threshold=0.9
+        )
+        pair = UnmatchedInstancePair(prediction_arr=pred, reference_arr=ref)
+        self.assertEqual(matcher.match_instances(pair).matched_instances, [])
+        matched = matcher.match_instances(
+            pair,
+            voxelspacing=(1.0, 1.0),
+            metric_kwargs={Metric.NSD: {"threshold": 2.0}, Metric.ASSD: {}},
+        )
+        self.assertEqual(matched.matched_instances, [1])
+
+    def test_direct_match_instances_rejects_invalid_settings(self):
+        pred, ref = self._shifted_pair()
+        matcher = NaiveThresholdMatching(
+            matching_metric=Metric.NSD, matching_threshold=0.9
+        )
+        pair = UnmatchedInstancePair(prediction_arr=pred, reference_arr=ref)
+        for metric_kwargs in (
+            {Metric.NSD: {"tolerance": 2.0}},  # misspelled / unknown name
+            {Metric.NSD: {"voxelspacing": (1.0, 1.0)}},  # set with voxelspacing
+        ):
+            with self.subTest(metric_kwargs=metric_kwargs):
+                with self.assertRaises(ValueError):
+                    matcher.match_instances(pair, metric_kwargs=metric_kwargs)
