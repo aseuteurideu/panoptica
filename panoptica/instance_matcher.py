@@ -1,11 +1,12 @@
 """Algorithms for matching predicted instances to reference instances."""
 
 from abc import ABCMeta, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
 from panoptica._functionals import (
+    _expand_labels,
     _calc_matching_metric_of_overlapping_labels,
     _calc_matching_metric_of_overlapping_partlabels,
     _get_orig_onehotcc_structure,
@@ -148,13 +149,31 @@ class InstanceMatchingAlgorithm(SupportsConfig, metaclass=ABCMeta):
                 voxelspacing=voxelspacing,
             )
 
+        # Matching may score a modified copy (e.g. with expanded instances), but the
+        # resulting labelmap is always applied to the original arrays
+        scoring_pair, scoring_context = self._scoring_pair(
+            unmatched_instance_pair, context
+        )
         instance_labelmap = self._match_instances(
-            unmatched_instance_pair,
-            context,
+            scoring_pair,
+            scoring_context,
             **kwargs,
         )
 
         return map_instance_labels(unmatched_instance_pair, instance_labelmap)
+
+    def _scoring_pair(
+        self,
+        unmatched_instance_pair: UnmatchedInstancePair,
+        context: MatchingContext | None,
+    ) -> tuple[UnmatchedInstancePair, MatchingContext | None]:
+        """Return the instance pair (and its matching context) that matching scores are computed on.
+
+        The default is the input pair and context themselves. Subclasses may return a
+        modified copy; it only affects which instances are matched, not the evaluated
+        metrics.
+        """
+        return unmatched_instance_pair, context
 
     def _calculate_matching_metric_pairs(
         self,
@@ -251,17 +270,92 @@ def map_instance_labels(
 
 
 class ThresholdBasedMatching(InstanceMatchingAlgorithm):
-    """Base class for matchers that rely on a metric and a cutoff threshold."""
+    """Base class for matchers that rely on a metric and a cutoff threshold.
+
+    All threshold-based matchers accept ``matching_dilation``: if set, reference and
+    predicted instances are grown by that distance (in the unit of voxelspacing),
+    without overlapping each other, before matching scores are computed. See
+    NaiveThresholdMatching for details.
+    """
 
     def __init__(
         self,
         matching_metric: Metric = Metric.IOU,
         matching_threshold: float = 0.5,
         strict_threshold: bool = False,
+        matching_dilation: float | None = None,
     ):
         self._matching_metric = matching_metric
         self._matching_threshold = matching_threshold
         self._strict_threshold = strict_threshold
+        if matching_dilation is not None and (
+            isinstance(matching_dilation, bool)
+            or not isinstance(matching_dilation, (int, float, np.integer, np.floating))
+            or not np.isfinite(matching_dilation)
+            or matching_dilation < 0
+        ):
+            raise ValueError(
+                f"matching_dilation must be None or a finite number >= 0, got {matching_dilation!r}"
+            )
+        self._matching_dilation = (
+            float(matching_dilation) if matching_dilation is not None else None
+        )
+
+    def _scoring_pair(
+        self,
+        unmatched_instance_pair: UnmatchedInstancePair,
+        context: MatchingContext | None,
+    ) -> tuple[UnmatchedInstancePair, MatchingContext | None]:
+        """Expand all instances by ``matching_dilation`` (if set) before scoring.
+
+        Instances grow into the background without overlapping each other, see
+        ``_expand_labels``. The distance is in the unit of voxelspacing.
+        """
+        if not self._matching_dilation:
+            return unmatched_instance_pair, context
+        # _spatial_instance_map returns a different array exactly for flattened
+        # one-hot input, which (like part labels) has no plain spatial label map
+        if context is not None and (
+            context.is_part_group
+            or _spatial_instance_map(
+                unmatched_instance_pair.reference_arr, context, Metric.ASSD
+            )
+            is not unmatched_instance_pair.reference_arr
+        ):
+            raise ValueError(
+                "matching_dilation is not supported for part labels or one-hot input."
+            )
+        voxelspacing = context.voxelspacing if context is not None else None
+        # The arrays may be cropped close to the instances (e.g. crop_at_start), so
+        # pad them first: otherwise growth would stop at the array border. Only the
+        # labelmap of this pair is used, so its shape may differ from the input.
+        # The padding is computed per axis, so a fine axis does not inflate the others.
+        ndim = unmatched_instance_pair.reference_arr.ndim
+        spacing = voxelspacing if voxelspacing is not None else (1.0,) * ndim
+        pad = [
+            (n, n)
+            for n in (int(np.ceil(self._matching_dilation / sp)) for sp in spacing)
+        ]
+        scoring_pair = UnmatchedInstancePair(
+            prediction_arr=_expand_labels(
+                np.pad(unmatched_instance_pair.prediction_arr, pad),
+                self._matching_dilation,
+                voxelspacing,
+            ),
+            reference_arr=_expand_labels(
+                np.pad(unmatched_instance_pair.reference_arr, pad),
+                self._matching_dilation,
+                voxelspacing,
+            ),
+        )
+        # The padded arrays have a new shape: record it in the context, so they are
+        # never mistaken for flattened one-hot data (see _spatial_instance_map)
+        if context is not None:
+            context = replace(
+                context,
+                processing_pair_orig_shape=scoring_pair.reference_arr.shape,
+            )
+        return scoring_pair, context
 
     @classmethod
     def _yaml_repr(cls, node) -> dict:
@@ -269,6 +363,7 @@ class ThresholdBasedMatching(InstanceMatchingAlgorithm):
             "matching_metric": node._matching_metric,
             "matching_threshold": node._matching_threshold,
             "strict_threshold": node._strict_threshold,
+            "matching_dilation": node._matching_dilation,
         }
 
     @abstractmethod
@@ -328,6 +423,7 @@ class NaiveThresholdMatching(ThresholdBasedMatching):
         matching_metric (Metric): The metric used for matching.
         matching_threshold (float): The threshold for matching instances. For distance-based matching metrics (e.g., ASSD, HD, HD95, CEDI), it is a distance in the unit of voxelspacing.
         allow_many_to_one (bool): Whether to allow many-to-one matching.
+        matching_dilation (float | None): Distance (in the unit of voxelspacing) by which instances are grown, without overlap, before matching scores are computed; evaluated metrics use the original masks. See __init__. Defaults to None (no dilation).
     """
 
     def __init__(
@@ -336,6 +432,7 @@ class NaiveThresholdMatching(ThresholdBasedMatching):
         matching_threshold: float = 0.5,
         allow_many_to_one: bool = False,
         strict_threshold: bool = False,
+        matching_dilation: float | None = None,
     ) -> None:
         """
         Initialize the NaiveThresholdMatching instance.
@@ -347,8 +444,18 @@ class NaiveThresholdMatching(ThresholdBasedMatching):
             strict_threshold (bool): If True, a candidate must strictly beat the
                 threshold (``>`` instead of ``>=``), so e.g. ``matching_threshold=0``
                 rejects zero-overlap pairs. Defaults to False.
+            matching_dilation (float | None): If set, every reference and predicted
+                instance is grown by this distance (in the unit of voxelspacing) before
+                matching scores are computed. Instances grow into the background
+                without overlapping or merging, so nearby but non-overlapping instances
+                can be matched; as both sides grow, gaps of up to twice this distance
+                are bridged. Only the matching uses the grown instances; all evaluated
+                metrics use the original masks. Not supported for part labels or
+                one-hot input. Defaults to None (no dilation).
         """
-        super().__init__(matching_metric, matching_threshold, strict_threshold)
+        super().__init__(
+            matching_metric, matching_threshold, strict_threshold, matching_dilation
+        )
         self._allow_many_to_one = allow_many_to_one
 
     def _match_instances(  # type: ignore[override]
@@ -405,6 +512,7 @@ class NaiveThresholdMatching(ThresholdBasedMatching):
             "matching_threshold": node._matching_threshold,
             "allow_many_to_one": node._allow_many_to_one,
             "strict_threshold": node._strict_threshold,
+            "matching_dilation": node._matching_dilation,
         }
 
 
@@ -413,6 +521,11 @@ class MaxBipartiteMatching(ThresholdBasedMatching):
     Instance matching algorithm that performs optimal one-to-one matching based on maximum bipartite graph matching.
 
     This implementation maximizes the global matching score between predictions and references.
+
+    Attributes:
+        matching_metric (Metric): The metric to be used for matching.
+        matching_threshold (float): The threshold for matching instances. For distance-based matching metrics (ASSD, HD, HD95, CEDI), it is a distance in the unit of voxelspacing.
+        matching_dilation (float | None): Distance (in the unit of voxelspacing) by which instances are grown, without overlap, before matching scores are computed; evaluated metrics use the original masks. See NaiveThresholdMatching. Defaults to None (no dilation).
     """
 
     def _match_instances(  # type: ignore[override]
@@ -511,6 +624,7 @@ class MaxBipartiteMatching(ThresholdBasedMatching):
             "matching_metric": node._matching_metric,
             "matching_threshold": node._matching_threshold,
             "strict_threshold": node._strict_threshold,
+            "matching_dilation": node._matching_dilation,
         }
 
 
@@ -521,6 +635,7 @@ class MaximizeMergeMatching(ThresholdBasedMatching):
     Attributes:
         matching_metric (Metric): The metric to be used for matching.
         matching_threshold (float): The threshold for matching instances. For distance-based matching metrics (ASSD, HD, HD95, CEDI), it is a distance in the unit of voxelspacing.
+        matching_dilation (float | None): Distance (in the unit of voxelspacing) by which instances are grown, without overlap, before matching scores are computed; evaluated metrics use the original masks. See NaiveThresholdMatching. Defaults to None (no dilation).
     """
 
     def _match_instances(  # type: ignore[override]
@@ -625,4 +740,5 @@ class MaximizeMergeMatching(ThresholdBasedMatching):
             "matching_metric": node._matching_metric,
             "matching_threshold": node._matching_threshold,
             "strict_threshold": node._strict_threshold,
+            "matching_dilation": node._matching_dilation,
         }
